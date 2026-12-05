@@ -1,0 +1,608 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{makecell}
+\usepackage{xcolor}
+\usepackage[hyphens]{url}   % lets long URLs (e.g. reference [1]) break at hyphens
+\usepackage[colorlinks=true,linkcolor=black,citecolor=black,urlcolor=blue!55!black]{hyperref}
+
+\newcommand{\feat}[1]{\texttt{#1}}
+\newcommand{\GwS}{GO-when-STOP}
+\hyphenation{LightGBM}   % never break as "Light-GBM"
+
+\begin{document}
+
+\title{Reading the Light Without Seeing It:\\Inferring Traffic Signal State from\\Surrounding Vehicle Behavior}
+
+\author{\IEEEauthorblockN{Jacob Webster}
+\IEEEauthorblockA{Department of Computer Science and Engineering\\
+University of South Carolina, Columbia, SC, USA}}
+
+\maketitle
+
+% ---------------------------------------------------------------------------------------
+\begin{abstract}
+When a traffic signal is dark or hidden from view, an autonomous vehicle (AV) loses one of its most
+important inputs. Human drivers in that situation read the intersection from the behavior of other
+road users; we ask how far that strategy can be automated. From 16,384 scenarios in the Waymo Open
+Motion Dataset we build 1.96 million lane-level examples, each described by 17 features of
+surrounding-vehicle motion and labeled GO or STOP, and train a LightGBM classifier that is allowed
+to abstain. On held-out scenarios it commits on 52.2\% of examples with 95.0\% accuracy, and it
+predicts GO on only 2.5\% of the committed examples whose true label is STOP. A hand-written rule
+baseline at similar coverage reaches 83.9\% accuracy, with a 19.0\% rate of these dangerous errors.
+Compared at equal coverage with four learned baselines over five seeds, LightGBM is significantly
+more accurate than logistic regression, a random forest and a multilayer perceptron, and
+statistically tied with a recurrent model that sees 2\,s of history; the recurrent model makes
+fewer dangerous GO predictions. A feature-group ablation shows that the queue in the vehicle's own
+lane carries most of the accuracy, while traffic in other lanes supplies much of the safety. Error
+analysis shows that 57\% of the dangerous GO predictions occur while the light is yellow, which the
+labels count as STOP; on a true red, the model predicts GO only 1.1\% of the time. Most of the
+remaining risk therefore lies in how yellow is treated and in the first seconds after the light
+changes.
+\end{abstract}
+
+\begin{IEEEkeywords}
+autonomous vehicles, traffic signal state estimation, selective classification, gradient boosting,
+Waymo Open Motion Dataset
+\end{IEEEkeywords}
+
+% ---------------------------------------------------------------------------------------
+\section{Introduction}
+
+An autonomous vehicle normally reads a traffic signal with its cameras. That input can fail: the
+light can be occluded by a truck, washed out by glare, or switched off entirely. During the
+December 2025 power outage in San Francisco, Waymo robotaxis stalled at darkened intersections and
+in traffic lanes, a surge in remote-assistance requests delayed the company's response, and a
+committee of the city's Board of Supervisors later held a hearing on the
+episode~\cite{sfcta2025blackout}.
+
+Human drivers handle these situations by watching other drivers. A queue that sits still suggests a
+red light; a queue that starts to roll suggests a green; cross traffic flowing through the
+intersection suggests that the driver's own direction must wait. An AV already tracks every nearby vehicle for
+motion planning, so the same evidence is available to it at no extra sensing cost. The question is
+how reliably that evidence identifies the signal state, and whether a model can tell when it does
+not.
+
+We study this as a \emph{selective classification} problem. For every signal-controlled lane at
+every time step, a model predicts GO or STOP from the observed motion of the surrounding vehicles at
+or before that moment, or abstains. The model is intended as the middle step of a fallback ladder:
+use the light if it is visible; otherwise infer it from behavior if the model is confident; and
+otherwise fall back to the legal rule for a dark signal, an all-way stop. Because predicting GO when
+the light is really STOP is far more dangerous than the reverse, we report the rate of such errors,
+which we call \emph{\GwS{}}, as the primary safety metric throughout.
+
+Our contributions are:
+\begin{itemize}
+  \item A leakage-controlled feature pipeline that turns Waymo Open Motion Dataset (WOMD)
+        scenarios~\cite{ettinger2021womd} into 1.96 million lane-level examples described by 17
+        behavioral features, without using the AV's own motion, any signal-state field or any
+        future frame.
+  \item A LightGBM classifier with a two-stage abstention rule that, on scenario-disjoint test
+        data, is 95.0\% accurate when it commits on 52.2\% of examples.
+  \item A comparison with four learned baselines at matched coverage over five seeds, with
+        significance tests, showing that once the features and abstention rule are fixed,
+        LightGBM's lead over the weakest learned baseline is only 2.3 points of error, compared
+        with 11 points over the rule baseline.
+  \item An error analysis (feature-group ablation, a red-versus-yellow breakdown, and error as a
+        function of time since the light changed) that locates most of the remaining risk in
+        yellow lights and in the seconds after a phase change.
+\end{itemize}
+
+Section~\ref{sec:related} reviews related work. Section~\ref{sec:data} describes the data and task,
+Section~\ref{sec:method} the features, models and evaluation protocol, and
+Section~\ref{sec:results} the results. Section~\ref{sec:discussion} discusses what they imply and
+their limitations, and Section~\ref{sec:conclusion} concludes.
+
+% ---------------------------------------------------------------------------------------
+\section{Related Work}\label{sec:related}
+
+\textbf{Signal timing from vehicle data.}
+A long line of work estimates traffic signal timing from vehicle observations. Kerper
+et~al.~\cite{kerper2012tlse} learn the phase schedules of fixed-time signals from crowd-sourced
+velocity profiles. Protschky et~al.~\cite{protschky2014kalman} predict the switching times of
+traffic-adaptive signals with a Kalman filter fitted to historical data. Ban
+et~al.~\cite{ban2011queue} estimate queue lengths at signalized intersections from the travel times
+of probe vehicles, and Ugirumurera et~al.~\cite{ugirumurera2023signal} predict cycle lengths and red
+durations from probe data with machine-learning models. These methods aggregate many vehicles over
+many signal cycles to recover a timing plan. Our setting is different: we infer the instantaneous
+state of one lane's signal from a single 1\,s window of the vehicles an AV can see at that moment.
+
+\textbf{Inferring the environment from other agents.}
+The idea that other road users reveal a signal's state also appears in a patent that infers signal
+state from ``surrogate'' observations such as the behavior of other
+vehicles~\cite{lombrozo2014surrogate}. Parr et~al.~\cite{parr2021agentaware} estimate the state of
+an occluded traffic light by reasoning about the observed behavior of surrounding vehicles, and show
+that this outperforms methods that model the light alone. We pursue the same intuition at a larger
+scale, with a learned classifier trained on 1.4 million examples, an explicit abstention mechanism,
+a safety-oriented evaluation, and an analysis of where the remaining errors occur.
+
+\textbf{Selective classification.}
+Chow~\cite{chow1970reject} characterized the optimal trade-off between error and rejection for a
+classifier that may decline to answer. Geifman and El-Yaniv~\cite{geifman2017selective} showed that
+thresholding the maximum predicted class probability gives an effective selective classifier for
+deep networks, and evaluated such classifiers by their risk at a given coverage. We use the same
+kind of confidence threshold, add a rule that abstains when there is no evidence at all, and compare
+models at equal coverage, following this risk--coverage view.
+
+% ---------------------------------------------------------------------------------------
+\section{Data and Task}\label{sec:data}
+
+\subsection{Dataset}
+We use the scenario format of the Waymo Open Motion Dataset~\cite{ettinger2021womd,waymo_open_dataset}.
+Each scenario is a 9.1\,s segment of real driving sampled at 10\,Hz. It contains the tracks of all
+observed agents and, at every time step, the state of each traffic-signal-controlled lane and the
+position of its stop point. We use the first 50 of the 1,000 training shards; the 16,384 scenarios
+in them that contain at least one signal-controlled lane provide our examples.
+
+\subsection{Examples and labels}
+One example is created for each (scenario, signal-controlled lane, time step). Time steps are
+sampled every 0.5\,s (every fifth frame), since adjacent frames are nearly identical, starting 1\,s
+into the scenario so that 1\,s of history is available. Waymo's eight known lane states are mapped to
+two classes:
+\begin{itemize}
+  \item \textbf{GO}: green and green arrow;
+  \item \textbf{STOP}: red, red arrow and flashing red, together with yellow, yellow arrow and
+        flashing yellow.
+\end{itemize}
+Examples whose state is \textsc{unknown} are dropped. Yellow is merged into STOP as the conservative
+choice: a GO prediction tells the vehicle it may proceed, which a yellow light does not guarantee.
+Section~\ref{sec:yellow} examines the consequences of this choice. Of the resulting 1,956,005
+examples, 64.8\% are red, 3.5\% yellow and 31.7\% green, so 68.3\% are labeled STOP.
+
+\subsection{Split}
+To keep any scenario from appearing in more than one set, the split is made by shard
+(Table~\ref{tab:split}). Validation data are used only for early stopping; all reported results are on
+the 390,902 test examples.
+
+\begin{table}[t]
+  \caption{Scenario-disjoint data split.}
+  \label{tab:split}
+  \centering
+  \footnotesize
+  \begin{tabular}{lcrrr}
+    \toprule
+    Set & Shards & Scenarios & Examples & STOP share \\
+    \midrule
+    Train      & 0--35  & 11,825 & 1,408,838 & 68.2\% \\
+    Validation & 36--39 &  1,323 &   156,265 & 67.4\% \\
+    Test       & 40--49 &  3,236 &   390,902 & 68.9\% \\
+    \midrule
+    Total      & 0--49  & 16,384 & 1,956,005 & 68.3\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Task and metrics}
+For each example $i$ with true label $y_i \in \{\text{GO}, \text{STOP}\}$, a predictor outputs
+$\hat{y}_i \in \{\text{GO}, \text{STOP}, \bot\}$, where $\bot$ means abstain. Let
+$C = \{i : \hat{y}_i \neq \bot\}$ be the committed examples among the $N$ test examples. We report
+\begin{align}
+  \text{coverage} &= |C| / N, \\
+  \text{accuracy} &= \bigl|\{i \in C : \hat{y}_i = y_i\}\bigr| \,/\, |C|, \\
+  \text{\GwS{}} &= \frac{\bigl|\{i \in C : y_i = \text{STOP},\ \hat{y}_i = \text{GO}\}\bigr|}
+                        {\bigl|\{i \in C : y_i = \text{STOP}\}\bigr|},
+\end{align}
+and use \emph{error} for $1 - \text{accuracy}$. Accuracy and \GwS{} are always computed over the
+committed examples only.
+
+% ---------------------------------------------------------------------------------------
+\section{Method}\label{sec:method}
+
+\subsection{Behavioral features}
+
+All features are measured in the frame of the lane's stop line (Fig.~\ref{fig:zones}). The lane's
+direction of travel is taken from its map polyline near the stop point, and every other vehicle is
+projected onto it to obtain a longitudinal position $s$ (negative before the line) and a lateral
+offset. A vehicle belongs to the lane if it is within 1.8\,m laterally (about half a lane) and its
+heading is within $30^\circ$ of the lane direction. Two zones are defined along the lane:
+\begin{itemize}
+  \item the \textbf{approach} zone, $-40\,\text{m} < s < 2\,\text{m}$, which holds the queue; and
+  \item the \textbf{crossing} zone, $2\,\text{m} \le s < 30\,\text{m}$, restricted to vehicles moving
+        faster than 2\,m/s.
+\end{itemize}
+A vehicle slower than 0.5\,m/s counts as stopped, and the \emph{lead} vehicle is the vehicle in the
+approach zone closest to the line.
+
+From these zones we compute eight own-lane approach features and three own-lane crossing features,
+some of which are also measured 1\,s earlier. Context comes from every other signal-controlled lane
+whose stop point lies within 60\,m. The same zone statistics are computed for each such lane and
+aggregated by the lane's heading relative to ours (counts are summed; speed takes the maximum):
+\emph{conflicting} lanes ($60^\circ$--$120^\circ$, i.e.\ cross traffic), \emph{opposing} lanes
+($>150^\circ$) and \emph{parallel} lanes ($<20^\circ$, the same direction). Only the behavior of
+those lanes is used, never their signal state. Table~\ref{tab:features} lists all 17 features. When
+a zone is empty, its speed and lead-vehicle features are left missing, and each model handles
+missing values explicitly (Sections~\ref{sec:classifier} and~\ref{sec:baselines}).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.92\columnwidth]{figures/zones.pdf}
+  \caption{Zones in which the 17 behavioral features are measured, for one approach lane heading
+  north (not to scale). The approach zone (amber) holds the queue up to the stop line, and the
+  crossing zone (hatched) captures vehicles leaving it. Other signal-controlled lanes within 60\,m
+  are grouped as conflicting, opposing or parallel by their heading relative to the ego lane.}
+  \label{fig:zones}
+\end{figure}
+
+\begin{table}[t]
+  \caption{The 17 input features, grouped by zone, with each feature's share of the total split
+  gain in the trained LightGBM model. The four largest shares are in bold.}
+  \label{tab:features}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabular}{@{}l p{4.4cm} r@{}}
+    \toprule
+    Feature & Description & Gain \\
+    \midrule
+    \multicolumn{3}{@{}l}{\textit{Own-lane approach (40\,m before to 2\,m past the line)}} \\
+    \feat{n\_app}              & vehicles in the approach zone            &  0.5\% \\
+    \feat{n\_app\_prev}        & vehicles in the approach zone 1\,s ago   &  1.4\% \\
+    \feat{n\_app\_stopped}     & approach vehicles below 0.5\,m/s         &  0.3\% \\
+    \feat{app\_frac\_stopped}  & fraction of approach vehicles stopped    &  0.5\% \\
+    \feat{app\_mean\_spd}      & mean speed in the approach zone          &  2.3\% \\
+    \feat{lead\_dist}          & lead vehicle's distance to the line      &  5.2\% \\
+    \feat{lead\_spd}           & lead vehicle's speed                     & \textbf{14.5\%} \\
+    \feat{lead\_dspd}          & lead vehicle's speed change over 1\,s    & \textbf{20.1\%} \\
+    \midrule
+    \multicolumn{3}{@{}l}{\textit{Own-lane crossing (2--30\,m past the line, $>$2\,m/s)}} \\
+    \feat{n\_crs}              & vehicles crossing                        &  1.6\% \\
+    \feat{n\_crs\_prev}        & vehicles crossing 1\,s ago               &  1.6\% \\
+    \feat{crs\_mean\_spd}      & mean speed of crossing vehicles          &  1.7\% \\
+    \midrule
+    \multicolumn{3}{@{}l}{\textit{Conflicting lanes ($60^\circ$--$120^\circ$, within 60\,m)}} \\
+    \feat{conf\_n\_crs}        & vehicles crossing on conflicting lanes   &  2.0\% \\
+    \feat{conf\_n\_app\_stopped} & vehicles stopped in conflicting queues &  1.9\% \\
+    \feat{conf\_max\_spd}      & highest conflicting-lane crossing speed  &  7.9\% \\
+    \midrule
+    \multicolumn{3}{@{}l}{\textit{Opposing lanes ($>150^\circ$, within 60\,m)}} \\
+    \feat{opp\_n\_crs}         & opposing vehicles crossing               &  0.4\% \\
+    \midrule
+    \multicolumn{3}{@{}l}{\textit{Parallel lanes ($<20^\circ$, within 60\,m)}} \\
+    \feat{par\_n\_crs}         & vehicles crossing on parallel lanes      & \textbf{23.4\%} \\
+    \feat{par\_n\_app\_stopped} & vehicles stopped in parallel queues     & \textbf{14.7\%} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Leakage controls.} Three sources of leakage are excluded by construction. The AV's own track
+is removed, because its motion is driven by the signal state that its perception stack already
+knows. No signal-state field of any lane, including neighboring lanes, is used as an input. Only
+frames at or before the prediction time are used.
+
+\subsection{Classifier}\label{sec:classifier}
+The main model is a LightGBM gradient-boosted tree ensemble~\cite{ke2017lightgbm} with learning rate
+0.05, 63 leaves, at least 100 examples per leaf, feature and bagging fractions of 0.8, and up to
+2,000 boosting rounds with early stopping after 50 rounds without improvement on the validation set.
+LightGBM handles missing values natively, so empty zones need no imputation.
+
+\subsection{Abstention}
+The model abstains in two cases:
+\begin{enumerate}
+  \item \textbf{No evidence:} there is no vehicle in any zone (own-lane approach or crossing, or
+        crossing on any conflicting, opposing or parallel lane). This covers 31.9\% of test
+        examples, so no model can exceed 68.1\% coverage.
+  \item \textbf{Low confidence:} the larger of the two class probabilities is below a threshold
+        $\tau$ (0.8 unless stated otherwise).
+\end{enumerate}
+An abstention hands control to the all-way-stop fallback, which is always legal and conservative.
+
+\subsection{Baselines}\label{sec:baselines}
+\textbf{Rule baseline.} A hand-written rule predicts GO if own-lane or parallel traffic is crossing;
+otherwise it predicts STOP if the lead vehicle is within 10\,m of the line and slower than
+0.5\,m/s, or if conflicting traffic is crossing; and it abstains in all other cases. An earlier
+version of this work compared against this rule alone, which reviewers judged too weak to show what
+a learned model adds. We therefore added the following learned baselines, all trained on the same
+features and split and subject to the same no-evidence rule.
+
+\textbf{Majority class} predicts STOP on every example with evidence.
+\textbf{Random forest}~\cite{breiman2001rf} uses 200 trees with up to 255 leaves (LightGBM's
+random-forest mode, feature fraction 0.6, bagging fraction 0.632).
+\textbf{Logistic regression}, a two-layer \textbf{MLP} (128 and 64 ReLU units, dropout 0.1) and a
+\textbf{GRU}~\cite{cho2014gru} (64 hidden units) are trained in PyTorch~\cite{paszke2019pytorch} with
+Adam (learning rate $10^{-3}$, batch size 4,096, up to 20 epochs, early stopping on validation loss
+with patience 3). For these models, missing values are set to zero with an added missing-value
+indicator, and inputs are standardized with training-set statistics. The GRU is the only model that
+sees history: it reads the lane's last four examples (2\,s), zero-padded at the start of a scenario.
+
+\subsection{Evaluation protocol}
+At a fixed threshold, different models commit on different fractions of the data, which makes their
+accuracies hard to compare. For the model comparison we therefore fix coverage instead: each model
+commits on the 50\% of all test examples about which it is most confident (never on no-evidence
+examples), and abstains on the rest. Each learned model is trained with five random seeds; we report
+mean $\pm$ standard deviation and test each difference from LightGBM with Welch's
+$t$-test~\cite{welch1947}. Latency is the mean time for one prediction at batch size 1, measured over
+1,000 test examples after warm-up, on a CPU for the tree models and on an NVIDIA RTX 5080 GPU for the
+PyTorch models.
+
+% ---------------------------------------------------------------------------------------
+\section{Results}\label{sec:results}
+
+\subsection{Operating points}
+
+Table~\ref{tab:operating} compares the rule baseline with LightGBM at two thresholds. At almost the
+same coverage as the rule, LightGBM is 11 points more accurate and reduces the \GwS{} rate from
+19.0\% to 2.5\%. Raising the threshold to 0.9 roughly halves the dangerous rate, to 1.3\%, at the cost
+of committing on 42.8\% of examples instead of 52.2\%.
+
+\begin{table}[t]
+  \caption{Rule baseline and LightGBM at fixed confidence thresholds (test set).}
+  \label{tab:operating}
+  \centering
+  \footnotesize
+  \begin{tabular}{lrrr}
+    \toprule
+    Method & Coverage & Accuracy & \GwS{} \\
+    \midrule
+    Rule baseline              & 53.8\% & 83.9\% & 19.0\% \\
+    LightGBM, $\tau = 0.8$     & 52.2\% & 95.0\% &  2.5\% \\
+    LightGBM, $\tau = 0.9$     & 42.8\% & 97.1\% &  1.3\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Fig.~\ref{fig:tradeoff} shows the full trade-off as the threshold is swept. The learned models follow
+nearly the same curve, except that logistic regression is clearly worse in error. The \GwS{} rate
+stays near or below 2.5\% up to about 50\% coverage and rises steeply beyond about 55\%, as the models
+begin to commit on more ambiguous scenes. The 0.8 threshold sits just before this knee.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_coverage_tradeoff.pdf}
+  \caption{Error rate (left) and \GwS{} rate (right) against coverage as the confidence threshold is
+  swept, for each learned model (averaged over five seeds). LightGBM is the solid amber line and the
+  GRU the blue line with circles. The rule baseline ($\blacklozenge$) is a single point because it
+  has no confidence score. The learned models trace nearly the same curve, apart from logistic
+  regression's higher error, and the dangerous rate rises sharply above about 55\% coverage. The
+  dotted vertical line marks the 50\% coverage used for the comparison in Table~\ref{tab:matched}.}
+  \label{fig:tradeoff}
+\end{figure*}
+
+\subsection{Comparison with learned baselines}
+
+Table~\ref{tab:matched} and Fig.~\ref{fig:matched} compare the learned models at 50\% coverage.
+LightGBM's error of 4.39\% is significantly lower than that of logistic regression, the random forest
+and the MLP ($p < 0.001$ in each case), and statistically tied with the GRU (4.31\%, $p = 0.10$). On
+safety, the GRU is the only model with significantly fewer dangerous predictions than LightGBM
+(1.92\% vs.\ 2.15\%, $p = 0.006$), while logistic regression and the random forest make
+significantly more. The majority-class reference, not shown in the table, never predicts GO, so its
+\GwS{} rate is zero, but its error is 31.3\%.
+
+Two conclusions follow. First, against learned baselines the choice of classifier matters much less
+than the rule baseline suggested: LightGBM's 11-point lead over the rule shrinks to 2.3 points of
+error over the weakest learned baseline, so most of the performance comes from the features and the
+abstention rule. Second, history appears to help safety: the one model that sees the lane's recent
+past makes the fewest dangerous predictions.
+
+\begin{table}[t]
+  \caption{Learned models at 50\% coverage (mean $\pm$ std over five seeds; $p$ from Welch's
+  $t$-test against LightGBM). Bold marks the best value in each column and any value statistically
+  tied with it.}
+  \label{tab:matched}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    Model & \makecell[r]{Error\\(\%)} & $p$ & \makecell[r]{GO-when-\\STOP (\%)} & $p$ \\
+    \midrule
+    Logistic regression & 6.66 $\pm$ 0.01 & $<$0.001 & 2.28 $\pm$ 0.04 & $<$0.001 \\
+    Random forest       & 5.16 $\pm$ 0.02 & $<$0.001 & 2.33 $\pm$ 0.02 & $<$0.001 \\
+    MLP                 & 4.64 $\pm$ 0.05 & $<$0.001 & 2.22 $\pm$ 0.15 & 0.35 \\
+    LightGBM            & \textbf{4.39 $\pm$ 0.03} & -- & 2.15 $\pm$ 0.03 & -- \\
+    GRU (2\,s history)  & \textbf{4.31 $\pm$ 0.08} & 0.10 & \textbf{1.92 $\pm$ 0.10} & 0.006 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_matched_coverage.pdf}
+  \caption{Error rate (left) and \GwS{} rate (right) when every model commits on its 50\% most
+  confident test examples. Error bars show $\pm 1$ standard deviation over five seeds. LightGBM
+  (amber) and the GRU (blue) are the most accurate and statistically tied; the GRU, which sees 2\,s
+  of lane history, makes the fewest dangerous GO predictions.}
+  \label{fig:matched}
+\end{figure*}
+
+\subsection{Which evidence matters: feature-group ablation}
+
+To measure what each kind of evidence contributes, LightGBM was retrained without each feature group
+and with only own-lane or only other-lane features, under the same protocol (50\% coverage, five
+seeds, Welch's $t$-test against the full model). Table~\ref{tab:ablation} and Fig.~\ref{fig:ablation}
+show the results.
+
+\begin{table}[t]
+  \caption{Feature-group ablation for LightGBM at 50\% coverage (five seeds). Changes in
+  parentheses are in percentage points relative to all features; all are significant at
+  $p < 0.001$ except those marked n.s.\ ($p > 0.3$).}
+  \label{tab:ablation}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}lcrr@{}}
+    \toprule
+    Features & \# & \makecell[r]{Error\\(\%)} & \makecell[r]{GO-when-\\STOP (\%)} \\
+    \midrule
+    \textbf{All features}         & 17 & \textbf{4.39}     & \textbf{2.15} \\
+    Without own-lane approach     &  9 & 10.26 (+5.87)     & 2.96 (+0.81) \\
+    Without conflicting traffic   & 14 &  5.53 (+1.14)     & 2.77 (+0.63) \\
+    Without parallel traffic      & 15 &  5.29 (+0.90)     & 2.51 (+0.37) \\
+    Without own-lane crossing     & 14 &  4.71 (+0.32)     & 2.14 (n.s.) \\
+    Without opposing traffic      & 16 &  4.40 (n.s.)      & 2.15 (n.s.) \\
+    Own lane only                 & 11 &  8.85 (+4.47)     & 4.11 (+1.97) \\
+    Other lanes only              &  6 & 12.13 (+7.74)     & 4.66 (+2.51) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_ablation.pdf}
+  \caption{Added error (left) and added \GwS{} rate (right), in percentage points relative to the
+  full model, when a feature group is removed or when only own-lane or only other-lane features are
+  kept. Error bars show $\pm 1$ standard deviation over five seeds. Of the single groups, the
+  own-lane approach zone costs the most accuracy when removed, while keeping only own-lane features
+  nearly doubles the dangerous rate.}
+  \label{fig:ablation}
+\end{figure*}
+
+The queue in the vehicle's own lane is the core signal: removing the approach group more than doubles
+the error. Other lanes, however, supply much of the safety. With own-lane features only, the \GwS{}
+rate nearly doubles (2.15\% to 4.11\%), and removing either conflicting or parallel traffic alone
+raises it significantly, so each adds independent evidence. Neither side works well on its own:
+own-lane features alone give 8.85\% error and other-lane features alone 12.13\%. Opposing traffic
+adds nothing once the other groups are present, and own-lane crossing adds little, plausibly because
+a vehicle crossing the line was visible a moment earlier as a moving queue.
+
+The ablation also qualifies the gain importances in Table~\ref{tab:features}. The two parallel-lane
+features hold 38\% of the total gain, nearly as much as the eight approach features (45\%), yet
+removing the parallel group costs only 0.90 points of error against 5.87 for the approach group. Gain
+measures how much the trees rely on a feature, not what would be lost without it: when one group is
+removed, correlated evidence in the others largely takes its place, whereas nothing can replace the
+own-lane queue.
+
+\subsection{Where the dangerous predictions come from}\label{sec:yellow}
+
+The labels count yellow as STOP. Table~\ref{tab:state} splits LightGBM's committed true-STOP
+examples ($\tau = 0.8$) back into red and yellow using Waymo's original lane state. Yellow makes up
+only 2.2\% of these examples, yet it accounts for 57\% of all \GwS{} errors, because the model
+predicts GO on 64\% of yellow examples. On a true red, it predicts GO only 1.1\% of the time.
+
+This pattern is largely expected. During a yellow phase, traffic legitimately keeps moving through
+the intersection, so the scene looks like a green: the model reads the behavior plausibly, but the
+label asks for STOP. Most of the remaining risk is therefore a question of how yellow should be
+labeled and handled, rather than a failure to read the scene.
+
+\begin{table}[t]
+  \caption{\GwS{} errors of LightGBM ($\tau = 0.8$) by the true state of the light.}
+  \label{tab:state}
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    True light & \makecell[r]{Committed\\STOP examples} & \makecell[r]{GO\\predictions} &
+    \makecell[r]{Rate on\\that light} & \makecell[r]{Share of\\GO errors} \\
+    \midrule
+    Red    & 148,660 & 1,668 & \textbf{1.1\%} & 43\% \\
+    Yellow &   3,376 & 2,174 & 64.4\%         & \textbf{57\%} \\
+    \midrule
+    Total  & 152,036 & 3,842 & 2.5\%          & 100\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% Defined here, a paragraph before its first mention, so that LaTeX reads it one page earlier and
+% can place it on the same page as its discussion (a figure* never appears on the page it is read).
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_time_since_change.pdf}
+  \caption{LightGBM ($\tau = 0.8$) error rate when committed (left) and coverage (right) by seconds
+  since the lane's light last changed, for changes to green (black) and changes away from green
+  (amber). The dotted line shows the level for the 91\% of test examples in which no change is
+  observed. Errors after a change to green are in the safe direction; errors after green ends are
+  the dangerous GO predictions of Table~\ref{tab:state}, and take about 5\,s to fall below 10\%.}
+  \label{fig:tsc}
+\end{figure*}
+
+\subsection{Error after the light changes}
+
+To see when the model fails, each test example was assigned the time since its lane's label last
+changed, counting only changes between consecutive samples 0.5\,s apart; a gap in a lane's record
+starts a new segment in which no change has yet been seen. Fig.~\ref{fig:tsc} shows LightGBM's error
+and coverage as a function of that time.
+
+Most test examples (91.4\%) have no observed change; on those, error is 2.9\% at 53.2\% coverage.
+After a light turns green, error is 96\% at the moment of the change, 18\% after 2\,s, and below 10\%
+from 3\,s onward, roughly the time a queue needs to start moving. These errors predict STOP for a
+green, the safe direction, and the model partly recognizes the ambiguity: its coverage drops to 32\%
+one second after the change. After green ends, error stays above 50\% for the first 2.5\,s and falls
+below 10\% only after about 5\,s, as vehicles continue through the yellow and cross traffic has yet
+to start. Coverage in this window falls to 24--28\%, but not far enough to avoid these errors, which
+are the dangerous predictions identified in Table~\ref{tab:state}.
+
+\subsection{Latency}
+Every model makes a decision in under 0.2\,ms at batch size 1: 0.035\,ms for logistic regression,
+0.040\,ms for the random forest, 0.103\,ms for the MLP, 0.136\,ms for LightGBM and 0.168\,ms for the
+GRU. This is more than 500 times faster than a 100\,ms (10\,Hz) planning cycle, so latency does not
+constrain the choice of model, and LightGBM needs no GPU.
+
+% ---------------------------------------------------------------------------------------
+\section{Discussion and Limitations}\label{sec:discussion}
+
+\textbf{What the model reads.} By gain, the strongest cues are the lead vehicle's speed and its
+change in speed over the last second, and whether vehicles in parallel lanes are crossing or
+stopped. This matches how a human driver reads an intersection: is the car in front starting to
+move, and is the lane alongside moving? The ablation adds that conflicting traffic contributes
+independent safety evidence, while opposing traffic is largely redundant.
+
+\textbf{Yellow lights.} Merging yellow into STOP was a conservative labeling choice, but it asks the
+model to call STOP while the scene still looks like GO. A three-class formulation, or a separate
+treatment of the yellow phase, would better match what the evidence can support, and would separate
+the truly dangerous case (GO on red, 1.1\%) from the ambiguous one.
+
+\textbf{Transitions.} A 1\,s window cannot distinguish a green that has just ended from one with
+traffic still flowing. The GRU's lower dangerous rate suggests that longer history helps, and that
+richer temporal features for the tree model are a natural next step.
+
+\textbf{Limitations.}
+\begin{itemize}
+  \item \emph{An AV that is first in line} has no vehicle ahead of it to read. Its prediction must
+        rest on other lanes, or the model abstains and the AV falls back to an all-way stop.
+  \item \emph{Turning traffic is undercounted}, because the crossing zone is a straight corridor
+        past the stop line.
+  \item \emph{Labels exist only for functioning, visible signals.} Waymo labels a light only when its
+        own vehicle can observe it, so \textsc{unknown} means ``not visible'', not ``dark''. When a
+        signal is truly dark, other drivers treat it as an all-way stop and there is no phase to
+        infer. The model is therefore directly applicable when a working signal is occluded or
+        unreadable. At a dark intersection its role is instead to recognize that the observed
+        behavior does not support a confident GO; the abstention rule is designed for this, but no
+        dark-signal data were available to test it.
+  \item \emph{Statistical scope.} Standard deviations and $p$-values reflect variation across
+        training seeds on a fixed test set. Examples within a scenario are correlated, so
+        scenario-level resampling would give wider intervals, and all data come from one dataset
+        and the cities it covers.
+\end{itemize}
+
+\textbf{Future work.} Natural extensions are to treat yellow as its own class, to give the tree model
+lane history, to add turn-aware crossing zones, to report scenario-level bootstrap confidence
+intervals, and to evaluate specifically on scenes where the AV's view of the light is blocked.
+
+% ---------------------------------------------------------------------------------------
+\section{Conclusion}\label{sec:conclusion}
+
+The motion of surrounding vehicles is enough to read a traffic signal's state much of the time. On
+held-out scenarios from the Waymo Open Motion Dataset, a LightGBM classifier with abstention is
+95.0\% accurate when it commits on about half of the examples, with a 2.5\% rate of dangerous GO
+predictions, and it abstains when there is nothing to read. Comparison with learned baselines shows
+that the features and the abstention rule, rather than the choice of classifier, carry most of this
+result. Error analysis shows that the queue in the vehicle's own lane provides most of the accuracy
+and other lanes much of the safety, and that most of the remaining risk lies in yellow lights and in
+the seconds after a change; on a true red, the model predicts GO only 1.1\% of the time.
+Behavior-based inference is therefore a credible fallback layer between a visible signal and an
+all-way stop, and the analysis points to specific next steps for making it safer.
+
+% ---------------------------------------------------------------------------------------
+\section*{Materials}
+\begin{itemize}
+  \item Code, data products and instructions to reproduce every result:\\
+        \url{https://github.com/Jacob-M-Webster/Waymo-Perception}
+  \item Presentation slides (PDF):\\
+        \url{https://github.com/Jacob-M-Webster/Waymo-Perception/blob/main/presentation/Waymo_Perception_Final.pdf}
+  \item Video presentation: \textit{link to be added}
+\end{itemize}
+The Waymo Open Motion Dataset itself is not redistributed; it is available from Waymo under its own
+license terms~\cite{waymo_open_dataset}.
+
+\section*{Acknowledgment}
+This work was completed for CSCE~585, Machine Learning Systems, at the University of South Carolina.
+The author thanks Waymo for making the Open Motion Dataset available for research.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
