@@ -3,6 +3,8 @@
 \usepackage{cite}
 \usepackage{amsmath,amssymb}
 \usepackage{graphicx}
+% Figures are found in figures/ or next to this file, as .pdf (preferred) or .png.
+\graphicspath{{figures/}{./}}
 \usepackage{booktabs}
 \usepackage{array}
 \usepackage{makecell}
@@ -219,7 +221,7 @@ missing values explicitly (Sections~\ref{sec:classifier} and~\ref{sec:baselines}
 
 \begin{figure}[t]
   \centering
-  \includegraphics[width=0.92\columnwidth]{figures/zones.pdf}
+  \includegraphics[width=0.92\columnwidth]{zones}
   \caption{Zones in which the 17 behavioral features are measured, for one approach lane heading
   north (not to scale). The approach zone (amber) holds the queue up to the stop line, and the
   crossing zone (hatched) captures vehicles leaving it. Other signal-controlled lanes within 60\,m
@@ -351,7 +353,7 @@ begin to commit on more ambiguous scenes. The 0.8 threshold sits just before thi
 
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=\textwidth]{figures/fig_coverage_tradeoff.pdf}
+  \includegraphics[width=\textwidth]{fig_coverage_tradeoff}
   \caption{Error rate (left) and \GwS{} rate (right) against coverage as the confidence threshold is
   swept, for each learned model (averaged over five seeds). LightGBM is the solid amber line and the
   GRU the blue line with circles. The rule baseline ($\blacklozenge$) is a single point because it
@@ -400,7 +402,7 @@ past makes the fewest dangerous predictions.
 
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=\textwidth]{figures/fig_matched_coverage.pdf}
+  \includegraphics[width=\textwidth]{fig_matched_coverage}
   \caption{Error rate (left) and \GwS{} rate (right) when every model commits on its 50\% most
   confident test examples. Error bars show $\pm 1$ standard deviation over five seeds. LightGBM
   (amber) and the GRU (blue) are the most accurate and statistically tied; the GRU, which sees 2\,s
@@ -441,7 +443,7 @@ show the results.
 
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=\textwidth]{figures/fig_ablation.pdf}
+  \includegraphics[width=\textwidth]{fig_ablation}
   \caption{Added error (left) and added \GwS{} rate (right), in percentage points relative to the
   full model, when a feature group is removed or when only own-lane or only other-lane features are
   kept. Error bars show $\pm 1$ standard deviation over five seeds. Of the single groups, the
@@ -500,7 +502,7 @@ labeled and handled, rather than a failure to read the scene.
 % can place it on the same page as its discussion (a figure* never appears on the page it is read).
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=\textwidth]{figures/fig_time_since_change.pdf}
+  \includegraphics[width=\textwidth]{fig_time_since_change}
   \caption{LightGBM ($\tau = 0.8$) error rate when committed (left) and coverage (right) by seconds
   since the lane's light last changed, for changes to green (black) and changes away from green
   (amber). The dotted line shows the level for the 91\% of test examples in which no change is
