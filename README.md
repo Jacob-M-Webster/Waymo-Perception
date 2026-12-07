@@ -71,6 +71,8 @@ At a fixed threshold, each model commits on a different share of rows, so here e
 | **LightGBM** | **4.39 ± 0.03%** | – | 2.15 ± 0.03% | – | 0.136 ms (CPU) |
 | GRU (2 s history) | 4.31 ± 0.08% | 0.10 | **1.92 ± 0.10%** | 0.006 | 0.168 ms (GPU) |
 
+The seed statistics hold the test set fixed, and rows from one scenario are correlated, so `bootstrap.py` also resamples the 3,236 test scenarios (2,000 times, seed-0 models, paired differences in `data/bootstrap_ci.csv`). It agrees with the table above with one exception: logistic regression's higher GO-when-STOP rate is not significant across test scenarios (+0.06 points, 95% CI −0.08 to +0.21). The GRU's error is within −0.13 to +0.16 points of LightGBM's, so the gap is small, and its lower GO-when-STOP rate holds (−0.20 points, 95% CI −0.33 to −0.08).
+
 ![Error and GO-when-STOP rate at 50% coverage for each learned model](data/fig_matched_coverage.png)
 
 *Figure 1. Error rate (left) and GO-when-STOP rate (right) when every model commits on the same 50% of test rows. Error bars show ± 1 std over 5 seeds. LightGBM (amber) and the GRU (blue) are the most accurate. The GRU makes the fewest dangerous GO calls.*
@@ -127,7 +129,7 @@ Yellow is only 2% of the committed STOP rows but causes 57% of the dangerous cal
 
 - **After green:** error is 96% at the moment of the change, 18% after 2 s, and under 10% after 3 s, while the queue starts moving. This error is always in the safe direction (STOP when it is GO).
 - **After green ends:** error stays above 50% for 2.5 s and falls below 10% after about 5 s, the length of a typical yellow plus the time for cross traffic to start. These are the dangerous calls from the table above.
-- Coverage drops right after a change (to 32% one second after green), so the model partly recognises its own uncertainty, but not enough.
+- Coverage dips only modestly after a change (44% at the moment the light turns green and 32% one second later, against 53% with no change), so the model does not reliably abstain on these ambiguous rows.
 
 ### Known Limitations
 - **Transitions are the weak point.** After a light turns green, the model takes about 3 s to fall below 10% error (safe direction). After green ends, it takes about 5 s (dangerous direction, mostly during the yellow). See Figure 4.
@@ -149,7 +151,7 @@ BibTeX for all references is in [`references.bib`](references.bib).
 - Python 3 (tested with 3.14)
 - numpy, pandas, pyarrow, lightgbm, protobuf
 - For the baseline comparison and plots: torch, scipy, matplotlib
-- LightGBM runs on CPU. The PyTorch baselines use a CUDA GPU if one is available (results above were run on an RTX 5080) and fall back to CPU otherwise.
+- LightGBM runs on CPU. The PyTorch baselines use a CUDA GPU if one is available (results above were run on an RTX 5080, with the CPU timings on an Intel Core Ultra 9 285K) and fall back to CPU otherwise.
 - Do **not** install `waymo-open-dataset-*`. The needed protos are already compiled into `model/waymo_open_dataset/`.
 
 *TODO: add `pyproject.toml` and `uv.lock` (uv package manager) as required by the course.*
@@ -163,12 +165,14 @@ BibTeX for all references is in [`references.bib`](references.bib).
 |   |- ablation_*.csv        # feature-group ablation results and summary
 |   |- danger_by_state.csv   # GO-when-STOP split into red vs. yellow
 |   |- time_since_change.csv # error and coverage by seconds since the light changed
+|   |- bootstrap_ci.csv      # scenario-level bootstrap 95% CIs for the main results
 |   |- fig_*.png             # figures produced by result.py
 |- model
 |   |- extract_features.py   # scenario shards -> per-(lane, timestep) feature parquet files
 |   |- train.py              # rule baseline + LightGBM, abstention sweep, saves model.txt
 |   |- baselines.py          # LightGBM vs. learned baselines, 5 seeds, writes data/*.csv
 |   |- analysis.py           # feature-group ablation, red vs. yellow, error vs. time since change
+|   |- bootstrap.py          # scenario-level bootstrap confidence intervals
 |   |- model.txt             # trained LightGBM model
 |   |- approaches.py         # groups lanes into N/E/S/W approaches, exports scenes/timelines
 |   |- predict_scene.py      # runs the model on every step of one scenario
@@ -210,6 +214,10 @@ BibTeX for all references is in [`references.bib`](references.bib).
    ```bash
    python analysis.py --feats feats --out ../data --seeds 5
    ```
+   Then compute scenario-level bootstrap confidence intervals (a few minutes with a GPU). This writes `data/bootstrap_ci.csv`:
+   ```bash
+   python bootstrap.py --feats feats --out ../data --reps 2000
+   ```
 7. Build the summary table, significance tests and figures from those results (run from the repo root):
    ```bash
    cd ..
@@ -228,4 +236,5 @@ BibTeX for all references is in [`references.bib`](references.bib).
 - Presentation slides: [PDF](presentation/Waymo_Perception_Final.pdf) · [PowerPoint](presentation/Waymo_Perception_Final.pptx)
 
 ## Acknowledgments
+- This project grew out of WayFinder, a hackathon project started with Megan Mendez, Zhiting Li and Anthony Le at ShellHacks 2026, which explored using surrounding traffic behavior as a fallback when an autonomous vehicle cannot see the traffic light. The features, models, experiments and analysis in this repository are my own.
 - Waymo, for the Open Motion Dataset.

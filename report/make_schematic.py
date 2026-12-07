@@ -75,7 +75,9 @@ ax.annotate("Own-lane crossing\n2–30 m past the line,\n> 2 m/s", xy=(0.95, 4.2
 ax.text(-9.3, 3.0, "Conflicting\n60–120° off", color=MUTED, fontsize=7, va="center", bbox=BOX)
 ax.text(-6.2, 6.6, "Opposing\n> 150° off", color=MUTED, fontsize=7, va="center", bbox=BOX)
 ax.text(2.3, -5.4, "Parallel\n< 20° off", color=MUTED, fontsize=7, va="center", bbox=BOX)
-ax.text(-9.3, -11.2, "Not to scale. Ego lane heading north.", color=MUTED, fontsize=6, style="italic")
+# just below the drawing, so the dashed circle never runs through it
+ax.text(-9.3, -11.7, "Not to scale. Ego lane heading north.", color=MUTED, fontsize=6, style="italic",
+        va="top", clip_on=False)
 
 os.makedirs(os.path.join(HERE, "figures"), exist_ok=True)
 for ext in ("pdf", "png"):

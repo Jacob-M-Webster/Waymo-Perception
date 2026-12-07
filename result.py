@@ -26,9 +26,10 @@ NAMES = {"rule": "Rule baseline", "majority": "Majority class", "logreg": "Logis
          "rf": "Random forest", "mlp": "MLP", "gru": "GRU (2 s history)", "lgbm": "LightGBM"}
 LEARNED = ["logreg", "rf", "mlp", "gru", "lgbm"]
 # LightGBM (the main model) and the GRU (best challenger) get color; other baselines recede to gray.
-COLOR = {"lgbm": "#d98e04", "gru": "#3b6ea8", "logreg": "#9c9c9c", "rf": "#9c9c9c", "mlp": "#9c9c9c",
+COLOR = {"lgbm": "#d98e04", "gru": "#3b6ea8", "logreg": "#a6a6a6", "rf": "#7a7a7a", "mlp": "#4f4f4f",
          "rule": "#191919"}
-STYLE = {"logreg": ":", "rf": "--", "mlp": "-."}   # gray baselines are told apart by line style
+STYLE = {"logreg": ":", "rf": "--", "mlp": "-."}   # gray baselines differ in shade, line style and marker
+MARKER = {"gru": "o", "logreg": "s", "rf": "^", "mlp": "v"}   # LightGBM is the only line without markers
 MIN_COV = 0.10   # below this a threshold commits on too few rows for a stable rate
 TEXT, MUTED, GRID = "#191919", "#666666", "#e5e5e5"
 
@@ -73,8 +74,9 @@ def fig_tradeoff(sweep, res):
         for m in ["logreg", "rf", "mlp", "gru", "lgbm"]:
             d = s[(s.model == m) & (s.coverage >= MIN_COV)].sort_values("coverage")
             y = (1 - d[col]) if col == "accuracy" else d[col]
-            # the GRU also gets markers so it stays distinct from LightGBM in grayscale
-            mk = dict(marker="o", ms=4, markevery=0.08) if m == "gru" else {}
+            # markers keep the lines apart in grayscale; staggered so overlapping curves don't stack them
+            i = list(MARKER).index(m) if m in MARKER else 0
+            mk = dict(marker=MARKER[m], ms=4, markevery=(0.02 * i, 0.08)) if m in MARKER else {}
             ax.plot(d.coverage * 100, y * 100, color=COLOR[m], lw=2, label=NAMES[m],
                     ls=STYLE.get(m, "-"), zorder=3 if m in ("lgbm", "gru") else 2, **mk)
         ry = (1 - rule.accuracy) if col == "accuracy" else rule.go_when_stop
@@ -142,6 +144,11 @@ def summarize_ablation(abl):
     return pd.DataFrame(rows).set_index("config")
 
 
+def signed(v):
+    """Change in points to 2 decimals, as in the report's ablation table: '+0.32', '−0.01', '0.00'."""
+    return "0.00" if abs(v) < 0.005 else f"{v:+.2f}".replace("-", "−")
+
+
 def fig_ablation(summ):
     s = summ.drop(index="all").sort_values("err_matched_delta")
     fig, axes = plt.subplots(1, 2, figsize=(10, 3.8), sharey=True)
@@ -154,7 +161,7 @@ def fig_ablation(summ):
         span = max(v.abs().max() + e.max(), 0.1)
         for yi, vi, ei in zip(y, v, e):
             ax.text(vi + ei + span * 0.03 if vi >= 0 else vi - ei - span * 0.03, yi,
-                    f"{vi:+.2f}".replace("-", "−"),
+                    signed(vi),
                     va="center", ha="left" if vi >= 0 else "right", color=TEXT, fontsize=9)
         ax.axvline(0, color=MUTED, lw=0.8)
         # leave room on the left only when a bar is negative (its label sits left of it)
